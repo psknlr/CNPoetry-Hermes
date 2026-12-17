@@ -153,6 +153,46 @@ class ServiceContext:
                               "recoverable": True}}
         return check_draft(lines, genre=body.get("genre", ""))
 
+    # ── 神经-符号耦合 ────────────────────────────────────────────
+    @property
+    def nesy(self):
+        from ..nesy.harness import get_harness
+        return get_harness()
+
+    @staticmethod
+    def _str_list(v, limit: int = 16):
+        if isinstance(v, str):
+            v = v.replace("，", ",").replace("\n", ",").split(",")
+        return [str(x).strip()[:20] for x in (v or []) if str(x).strip()][:limit]
+
+    def nesy_analyze(self, body: Dict) -> Dict:
+        ref, text = str(body.get("poem_ref", ""))[:120], str(body.get("text", ""))[:600]
+        if not ref and not text:
+            return {"error": {"code": "MISSING_ARG", "message": "需提供 poem_ref 或 text",
+                              "recoverable": True}}
+        return self.nesy.analyze(ref=ref, text=text)
+
+    def nesy_compose(self, body: Dict) -> Dict:
+        return self.nesy.compose(genre=str(body.get("genre", "七绝"))[:4],
+                                 theme=str(body.get("theme", ""))[:40],
+                                 keywords=self._str_list(body.get("keywords"), 6),
+                                 rhyme_char=str(body.get("rhyme_char", ""))[:1],
+                                 qishi=str(body.get("qishi", ""))[:6])
+
+    def nesy_critique(self, body: Dict) -> Dict:
+        lines = self._str_list(body.get("lines"), 16)
+        if not lines:
+            return {"error": {"code": "EMPTY_DRAFT", "message": "请提供草稿诗句（每行一句）",
+                              "recoverable": True}}
+        return self.nesy.critique(lines, genre=str(body.get("genre", ""))[:4])
+
+    def nesy_char(self, body: Dict) -> Dict:
+        return self.nesy.char_profile(str(body.get("char", ""))[:1], k=12)
+
+    def nesy_models(self) -> Dict:
+        from ..nesy.distributional import get_models
+        return get_models(self.engine.poems).summary()
+
     def tool(self, body: Dict) -> Dict:
         return self.registry.call(body.get("name", ""), body.get("arguments") or {})
 

@@ -193,7 +193,26 @@ _RE_AUTHOR_Q = re.compile(r"(?:诗风|生平|小传|哪些诗|档案|风格|代�
 _RE_INTERTEXT_Q = re.compile(r"(?:化用|袭用|互文|相似|出处相近|重出)")
 _RE_MATCH_Q = re.compile(r"(?:推荐|荐诗|想家|思乡|心情|适合|表达.{0,4}的诗)")
 _RE_TEACH_Q = re.compile(r"(?:学习|入门|教学|讲讲|介绍一下)")
+_RE_NESY_Q = re.compile(r"(?:神经符号|神经-符号|耦合|声情|音韵分析|音韵特征|双声|叠韵|诗眼|诗性|"
+                        r"文体归属|节奏切分|统计特征|四通道|多通道)")
+_RE_NESY_COMPOSE_Q = re.compile(r"(?:写|作|赋|来|创作)(?:一首|首)[^。？！\n]{0,12}?(五绝|七绝|五律|七律|绝句|律诗|诗)")
+_RE_NESY_CRITIQUE_Q = re.compile(r"(?:诊稿|改诗|改稿|帮我看看|帮我改|点评|诊断|修改建议|合不合律|是否合律)")
+_RE_NESY_CHAR_Q = re.compile(r"[「『\"‘]?([㐀-鿿])[」』\"’]?字的?(?:读音|音韵|声纽|韵部|音系|近义|语义近邻|档案)")
 _RE_GLOSS_Q = re.compile(r"(?:训诂|说文|本义|字义|([㐀-鿿])字?(?:是什么意思|的意思|何解))")
+
+
+def _draft_lines(q: str):
+    """从问题里抽取草稿：≥4 段等长五/七言汉字串视为诗稿。"""
+    runs = re.findall(r"[㐀-鿿]+", q)
+    for n in (7, 5):
+        cand = [r for r in runs if len(r) == n]
+        if len(cand) >= 4 and len(cand) in (4, 8):
+            return cand
+        if len(cand) > 8:
+            return cand[:8]
+        if 4 < len(cand) < 8:
+            return cand[:4]
+    return []
 
 
 class LocalProvider:
@@ -245,6 +264,30 @@ class LocalProvider:
 
         titles = re.findall(r"[《〈]([^》〉]{1,20})[》〉]", q)
         title = titles[0] if titles else None
+        # 神经-符号耦合路由：诊稿（含成句草稿）> 字档案 > 带题名的耦合分析 > 创作
+        if "poetry_nesy_critique" in names and _RE_NESY_CRITIQUE_Q.search(q):
+            draft = _draft_lines(q)
+            if draft:
+                return call("poetry_nesy_critique", {"lines": draft})
+        cm = _RE_NESY_CHAR_Q.search(q)
+        if cm and "poetry_nesy_char" in names:
+            return call("poetry_nesy_char", {"char": cm.group(1)})
+        if _RE_NESY_Q.search(q) and "poetry_nesy_analyze" in names:
+            if title:
+                return call("poetry_nesy_analyze", {"poem_ref": f"《{title}》"})
+            draft = _draft_lines(q)
+            if draft:
+                return call("poetry_nesy_analyze", {"text": "\n".join(draft)})
+        wm = _RE_NESY_COMPOSE_Q.search(q)
+        if wm and not title and "poetry_nesy_compose" in names:
+            g = wm.group(1)
+            genre = g if g in ("五绝", "七绝", "五律", "七律") else \
+                ("七律" if g == "律诗" else "七绝")
+            kws = re.findall(r"[「『]([㐀-鿿]{1,2})[」』]", q)
+            theme = re.sub(r"(?:请|帮我|给我)?(?:写|作|赋|来|创作)(?:一首|首)|五绝|七绝|五律|七律|绝句|律诗|"
+                           r"诗|关于|有关|为题|主题|意象|用|含|[的以和与，。！？、：:\s]", "",
+                           re.sub(r"[「『][^」』]*[」』]", "", q))
+            return call("poetry_nesy_compose", {"genre": genre, "theme": theme[:16], "keywords": kws[:3]})
         # 多题名或题名+对比意图 → 对比工具优先（单题名短路会吞掉对比问题）
         if len(titles) >= 2 or (title and _RE_DIFF_Q.search(q)):
             return call("poetry_differential", {"poem_refs": [f"《{t}》" for t in titles[:3]]}
@@ -320,6 +363,8 @@ class LocalProvider:
                     msg += f"（候选：{cands}）"
                 return f"（{msg}）"
             return f"（工具错误：{e}）"
+        if payload.get("nesy"):
+            return _render_nesy(payload)
         # 检索/荐诗类
         hits = payload.get("hits") or payload.get("recommendations")
         if hits:
@@ -426,3 +471,48 @@ class LocalProvider:
 
     def _plan(self, context: Dict) -> Dict:
         return {"goal": context.get("question", ""), "specialists": context.get("specialists", [])}
+
+
+def _render_nesy(p: Dict) -> str:
+    """神经-符号耦合工具结果的确定性呈现（证据层标注，今人拟作声明）。"""
+    kind = p.get("nesy")
+    trace = p.get("harness_trace") or {}
+    tail = (f"\n（运行轨迹 {len(trace.get('stages', []))} 阶段，链摘要 {trace.get('trace_digest','')}）"
+            if trace else "")
+    if kind == "analyze":
+        meta = p.get("metacognition") or {}
+        flags = "；".join(meta.get("uncertainty_flags", []))
+        return (p.get("narrative", "") + (f"\n【元认知】{flags} → {meta.get('action','')}" if flags else "")
+                + tail)
+    if kind == "compose":
+        if not p.get("composed"):
+            return "约束解码未得到合格候选。" + tail
+        body = "\n".join(p["composed"])
+        rep = p.get("repairs") or []
+        return (f"{p.get('declaration','')}\n{p.get('genre')}·{p.get('qishi')}·平水韵{p.get('rhyme_bu')}部"
+                f"（主题：{p.get('theme') or '—'}；意象：{'、'.join(p.get('keywords') or []) or '—'}）\n{body}\n"
+                f"验证器：{'；'.join(p.get('verdicts', []))}。诗性能量 {p.get('poeticity')}，"
+                f"软逻辑满足度 {p.get('soft_logic')}；候选 {p.get('n_hard_pass')}/{p.get('n_candidates')} 过硬约束"
+                + (f"，修复 {len(rep)} 处" if rep else "") + "。" + tail)
+    if kind == "critique":
+        sug = p.get("suggestions") or []
+        sug_s = "\n".join(f"- 第{x['line']}句 {x['before']} → {x['after']}（"
+                           + "、".join(f"{c['from']}→{c['to']}:{c['reason']}" for c in x["changes"]) + "）"
+                           for x in sug[:6])
+        rules = "、".join(r for r in (p.get("rule_issues") or []) if r)
+        return (f"{p.get('declaration','')}\n体裁判定：{p.get('genre')}。验证：{'；'.join(p.get('verdicts', []))}。"
+                + (f"律则初筛：{rules}（初筛，拗救不判）。" if rules else "") + "\n"
+                + (f"最小编辑建议（供参考）：\n{sug_s}\n" if sug_s else "")
+                + p.get("narrative", "") + tail)
+    if kind == "char":
+        ph = (p.get("phonetic") or {}).get("readings", [])
+        r0 = "；".join(f"{r.get('initial','')}母·{r.get('she','')}摄·{r.get('yun','')}韵·{r.get('tone4','')}声"
+                      f"（{r.get('coda_class','')}）" for r in ph[:3]) or "无考"
+        nb = "、".join(x["char"] for x in (p.get("semantic") or {}).get("neighbors", [])[:8])
+        li = p.get("linguistic") or {}
+        st = p.get("statistical") or {}
+        pp = "；".join(f"{x['line_len']}言偏好第{x['preferred_pos']}字" for x in st.get("position_preference", []))
+        return (f"「{p.get('char')}」四通道档案：\n【音韵·B 广韵】{r0}\n【语义·B PPMI 近邻】{nb or '—'}\n"
+                f"【语言·{'B' if li.get('via') == 'seed' else 'E'}】词类 {li.get('category')}（{li.get('via')}）\n"
+                f"【统计·B】语料频次 {st.get('corpus_freq')}；{pp}；常见后继 {''.join(st.get('top_successors', [])[:10])}")
+    return ""

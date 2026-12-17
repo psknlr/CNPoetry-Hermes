@@ -112,6 +112,31 @@ def main(argv=None) -> int:
     p.add_argument("--suite", default="all")
     p.add_argument("--limit", type=int, default=200)
 
+    # ── 神经-符号耦合（nesy）────────────────────────────────────
+    p = sub.add_parser("nesy-train", help="训练神经-符号耦合模型（语言模型/语义空间/能量模型/情感融合）")
+    p.add_argument("--quiet", action="store_true")
+    p = sub.add_parser("nesy", help="神经-符号耦合分析：四通道感知 × 双系统裁决")
+    p.add_argument("ref", nargs="?", default="", help="《题》@作者#首句 或 poem_id")
+    p.add_argument("--text", default="", help="直接分析诗稿（换行或，。分句）")
+    p.add_argument("--full", action="store_true", help="输出完整 JSON（含逐通道明细与事件链）")
+    p = sub.add_parser("nesy-compose", help="神经-符号约束创作（今人拟作）")
+    p.add_argument("--genre", default="七绝", choices=["五绝", "七绝", "五律", "七律"])
+    p.add_argument("--theme", default="")
+    p.add_argument("--keywords", default="", help="意象/关键字（逗号分隔）")
+    p.add_argument("--rhyme-char", default="")
+    p.add_argument("--qishi", default="", help="平起入韵/平起不入韵/仄起入韵/仄起不入韵")
+    p.add_argument("--full", action="store_true")
+    p = sub.add_parser("nesy-critique", help="神经-符号诊稿：验证 + 最小编辑建议（不改原稿）")
+    p.add_argument("lines", nargs="*", help="草稿诗句（每句一个参数）")
+    p.add_argument("--text", default="")
+    p.add_argument("--genre", default="")
+    p.add_argument("--full", action="store_true")
+    p = sub.add_parser("nesy-char", help="字的四通道档案（广韵音系/PPMI近邻/词类/位置偏好）")
+    p.add_argument("char")
+    p = sub.add_parser("nesy-eval", help="神经-符号耦合评测（消融/融合/约束生成/文体归属）")
+    p.add_argument("--n-gen", type=int, default=12, help="约束 vs 无约束生成各多少首")
+    p.add_argument("--out", default="", help="另存 JSON 报告路径")
+
     p = sub.add_parser("serve", help="Web 控制台")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
@@ -228,6 +253,40 @@ def main(argv=None) -> int:
     elif args.cmd == "evaluate":
         from .eval.suites import run_suites
         _print(run_suites(args.suite, limit=args.limit))
+    elif args.cmd == "nesy-train":
+        from .nesy.distributional import NesyModels, corpus_fingerprint, set_models
+        m = NesyModels.train(engine.poems, verbose=not args.quiet)
+        m.save(corpus_fingerprint())
+        set_models(m)
+        _print(m.summary())
+    elif args.cmd in ("nesy", "nesy-compose", "nesy-critique", "nesy-char"):
+        from .nesy.harness import compact, get_harness
+        from .textutil import split_lines
+        h = get_harness()
+        if args.cmd == "nesy":
+            res = h.analyze(ref=args.ref, text=args.text.replace("，", "\n").replace("。", "\n"))
+        elif args.cmd == "nesy-compose":
+            kws = [x for x in args.keywords.replace("，", ",").split(",") if x]
+            res = h.compose(args.genre, args.theme, kws, args.rhyme_char, args.qishi)
+        elif args.cmd == "nesy-critique":
+            import re as _re
+            lines = args.lines or [x for x in _re.split(r"[，。！？,.\s/／]+", args.text) if x]
+            res = h.critique(lines, args.genre)
+        else:
+            res = h.char_profile(args.char)
+            args.full = True
+        if args.cmd != "nesy-char" and not args.full and not res.get("error"):
+            from .llm.providers import _render_nesy
+            print(_render_nesy(compact(res)))
+        else:
+            _print(res)
+    elif args.cmd == "nesy-eval":
+        from .nesy.eval import run_nesy_eval
+        rep = run_nesy_eval(engine, n_gen=args.n_gen)
+        if args.out:
+            from pathlib import Path
+            Path(args.out).write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")
+        _print(rep)
     elif args.cmd == "serve":
         from .server.http_server import serve
         serve(host=args.host, port=args.port)

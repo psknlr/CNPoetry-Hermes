@@ -22,7 +22,15 @@ chinese-poetry 原始语料 → 作品级归一化（简繁双轨）→ 格律�
 → 意象/情感/题材规则挖掘 → 自主审核闸门（逐字回源）→ 跨诗归纳
 →（意象档案｜词牌定格｜诗人档案｜韵伴聚类｜互文检测）
 → Hermes Skill 编译 → 检索/荐诗/对比/教学/研究/多智能体合议多端调用
+→ 神经-符号耦合层（音韵×语义×语言×统计 四通道 · 能量/软逻辑双系统 · 约束生成 harness）
 ```
+
+> **新增：神经-符号耦合诗学智能体（NeSy Harness）**——四通道感知（《广韵》音系、
+> PPMI 语义、节奏/对仗、KN 语言模型与文体分布）× 双系统耦合（自监督诗性能量 +
+> Łukasiewicz 软逻辑，含统计诱导规则）× 约束生成（符号掩码解码 → 验证器 → 修复 →
+> 能量重排）。留出集消融：耦合 AUC 0.834（仅亚符号 0.641）；多通道情感融合 0.377
+> （单通道 ≤0.310）；约束生成硬约束通过率 100%，无约束统计解码 0%。
+> 设计、全部实验与诚实边界见 **[docs/NESY.md](docs/NESY.md)**。
 
 ## 核心原则
 
@@ -54,7 +62,8 @@ chinese-poetry 原始语料 → 作品级归一化（简繁双轨）→ 格律�
 git clone <本仓库>
 cd CNPoetry-Hermes
 
-# 一键全量流水线（语料 → 计量 → 规则 → 审核 → 归纳 → Skill，约 40 秒）
+# 一键全量流水线（语料 → 计量 → 规则 → 审核 → 归纳 → Skill → NeSy 模型，约 65 秒；
+# HERMES_SKIP_NESY=1 可跳过第 9 阶段，NeSy 模型在首次使用时按语料指纹懒训练）
 python3 -m hermes_poetry pipeline
 
 # 规则库统计 / 就绪探针
@@ -183,6 +192,29 @@ ClaimGuard（论断真实性，第二道闸门）：引文真实不等于推论�
 正确归属）、句数等数字复算、对古人心理状态的强断言与无证据无限定语的
 强解释标记「过度阐释风险」。启发式下界核验，边界如实声明。
 
+## 神经-符号耦合（NeSy Harness）
+
+```bash
+python3 -m hermes_poetry nesy "《春望》@杜甫"              # 四通道全息 × System1/System2 双系统裁决
+python3 -m hermes_poetry nesy-compose --genre 七绝 --theme 秋夜思乡 --keywords 月,雁
+python3 -m hermes_poetry nesy-critique 春风吹绿江南岸 明月何时照我还 故人一别三千里 独上高楼望远山
+python3 -m hermes_poetry nesy-char 愁                     # 字的音韵/语义/词类/位置偏好档案
+python3 -m hermes_poetry nesy-eval                        # E1–E4 消融实验（约 100 秒）
+```
+
+| 层 | 符号侧 | 亚符号侧 | 耦合方式 |
+|---|---|---|---|
+| 音韵 | 《广韵》声纽/摄/等/开合/韵尾、近体严格位、平水韵 | 四声熵、双声叠韵率、声情 G² 关联表 | 显著声情关联 → 自动生成软规则 |
+| 语义 | 意象/情感词库 | PPMI 字空间、SIF 句向量、Rocchio 情感原型 | 多通道对数线性池化 + JS 散度一致性 |
+| 语言 | 句读节奏模板、虚词/口语、合掌禁忌 | 凝聚度 PMI 切分、范畴 kNN 传播 | 统计切分校验声律节奏；多通道对仗打分 |
+| 统计 | — | KN 字三元模型、位置先验、时代×文体 NB | 约束程序作解码硬掩码，验证器诊断 → 统计最小编辑修复 |
+
+harness 七阶段（感知→接地→推理→行动→验证→修复→呈现），每阶段写入黑板事实
+（带通道/范式/证据层/置信度）和链式哈希事件；同输入同模型，事件链摘要逐字节一致。
+System 1 与 System 2 分歧、情感通道 JS 散度高、文体后验低或越域时，元认知层会
+升级到大模型（结论仍须过引用核验），离线时则标注「待复核」。生成内容一律声明
+**今人拟作**；诊稿只给建议，不改原稿。
+
 ## 接入真实大模型（可选）
 
 **方式 A：原生直连（零依赖，标准库 urllib，支持模型自主工具调用）**
@@ -246,7 +278,7 @@ python3 -m hermes_poetry llm-status
   词牌模式；同调异名（忆江南=望江南=梦江南=江南好）自动归并。
 - 另：OpenCC `TSCharacters.txt`（简繁归一字表，Apache-2.0）。
 - **生成产物（不入库）**：`data/poetry/` 与 `data/skills/` 由
-  `pipeline` 零依赖确定性重建（约 40 秒），manifest 记录逐文件 sha256
+  `pipeline` 零依赖确定性重建（约 65 秒，含 NeSy 模型），manifest 记录逐文件 sha256
   语料指纹；`readyz` 探针防「假健康」；BM25 索引扁平数组落盘缓存
   （指纹失效自动重建），CLI 冷启动端到端 12s → 2s。
 - **扩充**：`python3 -m hermes_poetry fetch` 可下载全唐诗全量（5.7 万首）、
@@ -272,6 +304,9 @@ python3 -m hermes_poetry llm-status
 | retrieval | 每首取最长一句作查询，命中原诗 | Top-1 94.0%，Top-5 98.7%，MRR 0.962 |
 | metrics | 体裁计量 vs 语料金标签（唐诗三百首等 tags） | 一致率 97.7% |
 | grounding | 自动问题库跑智能体，引用核验通过率 | 100%（local 后端） |
+| nesy E1 | 诗性能量判别：真诗 vs 5 类受控扰动（训练前预留切分） | 耦合 AUC 0.834；仅符号 0.813；仅亚符号 0.641 |
+| nesy E3 | 多通道情感融合（不含词表通道） | 0.377，多数类基线 0.308 |
+| nesy E4 | 约束生成硬约束通过率（平仄/押韵/原创） | 耦合 100%；无约束统计解码 0% |
 
 > 口径声明：grounding 衡量**检索落地与引用编排正确性**——local 为确定性
 > 后端，其高分不代表语言模型的诗学理解能力；解释质量评测（人评/LLM 评）
@@ -280,8 +315,8 @@ python3 -m hermes_poetry llm-status
 ## 测试与对抗审核
 
 ```bash
-HERMES_TEST_FAST=1 python3 -m unittest discover -s tests   # 快速层：26 项 <1s
-python3 -m unittest discover -s tests                       # 全量：86 项（含语料级）
+HERMES_TEST_FAST=1 python3 -m unittest discover -s tests   # 快速层：59 项 <1s（含 NeSy 单元层 25 项）
+python3 -m unittest discover -s tests                       # 全量：149 项（含语料级与 NeSy 集成层）
 ```
 
 `tests/test_review.py` 是「无原文，不成论断」的可执行契约：伪造证据跨度、
@@ -309,8 +344,10 @@ hermes_poetry/
 ├── agent/        ToolRegistry（能力代理）/CitationGuard/单智能体/多智能体合议
 ├── apps/         领域引擎：荐诗/对比/教学/全息/研究
 ├── eval/         检索/计量/引用落地三大评测
-├── server/       纯标准库 Web 控制台（17 视图中国风单页应用，宣纸/夜读双主题）
-└── cli.py        23 个子命令
+├── nesy/         神经-符号耦合：phonetic/distributional/linguistic/features/coupling/
+│                 verifiers/decoder/harness/eval（四通道 × 双系统 × 约束生成 harness）
+├── server/       纯标准库 Web 控制台（21 视图中国风单页应用，宣纸/夜读双主题）
+└── cli.py        33 个子命令
 ```
 
 ## 许可与研发机构

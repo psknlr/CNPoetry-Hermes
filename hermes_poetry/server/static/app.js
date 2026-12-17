@@ -768,6 +768,137 @@ views.feihua = async (main) => {
     el("div", { class: "card" }, log));
 };
 
+/* ── 神经符号工坊：四通道感知 × 双系统耦合 × 约束生成 ───────────── */
+const CH_CN = { phonetic: "音韵", semantic: "语义", linguistic: "语言", statistical: "统计" };
+function nesyBars(contrib) {
+  const vals = Object.values(contrib || {});
+  const maxAbs = Math.max(0.01, ...vals.map((v) => Math.abs(v)));
+  return Object.entries(contrib || {}).map(([k, v]) => el("div", { class: "kv" },
+    `${CH_CN[k] || k}　${v >= 0 ? "+" : ""}${v}`,
+    el("div", { class: "bar " + (v >= 0 ? "pos" : "neg"), style: `width:${Math.abs(v) / maxAbs * 60 + 2}%` })));
+}
+function nesyTrace(h) {
+  if (!h) return null;
+  return el("div", { class: "card" }, el("h3", {}, "Harness 运行轨迹",
+      el("span", { class: "dim" }, `　链摘要 ${esc((h.trace_digest || "").slice(0, 16))}　事实 ${h.blackboard ? h.blackboard.n_facts : "—"} 条`)),
+    (h.events || []).map((e) => el("div", { class: "kv" }, `${e.seq}. 〔${e.stage_cn}〕${e.actor}：${e.summary}`,
+      el("span", { class: "dim" }, `　#${e.chain}`))));
+}
+function nesyCoupling(cp) {
+  if (!cp) return null;
+  const en = cp.energy || {}, sl = cp.soft_logic || {}, dp = cp.dual_process || {};
+  return el("div", { class: "grid2" },
+    el("div", { class: "card" }, el("h3", {}, `System 1 能量判别　诗性 ${en.poeticity ?? "—"}`),
+      el("div", { class: "dim" }, "各通道对 logit 的贡献（标准化特征 × 学得权重）"), nesyBars(en.channel_contributions),
+      el("div", { class: "kv" }, "范式：" + Object.entries(en.paradigm_contributions || {}).map(([k, v]) => `${k} ${v}`).join("｜")),
+      (en.top_factors || []).slice(0, 5).map((f) => el("div", { class: "kv" }, `${f.desc || f.feature}：${f.contribution}`))),
+    el("div", { class: "card" }, el("h3", {}, `System 2 软逻辑　满足度 ${sl.satisfaction ?? "—"}`),
+      (sl.groundings || sl.violations || []).slice(0, 8).map((g) => el("div", { class: "kv" },
+        `${g.rule}${g.grounding ? "〔" + g.grounding + "〕" : ""}：真值 ${g.truth ?? g.distance ?? ""}`)),
+      el("div", { class: "kv" }, el("b", {}, dp.verdict || ""))));
+}
+views.nesy = async (main) => {
+  const out = el("div", {});
+  const mode = el("select", {}, [["analyze", "耦合分析"], ["compose", "约束创作"], ["critique", "诊稿"], ["char", "字档案"], ["models", "模型报告"]]
+    .map(([v, t]) => el("option", { value: v }, t)));
+  const ref = el("input", { placeholder: "《春望》@杜甫 或 poem_id；或在下方贴诗稿", style: "flex:1" });
+  const text = el("textarea", { rows: "4", placeholder: "诗稿（每行一句）", style: "width:100%" });
+  const genre = el("select", {}, ["七绝", "五绝", "七律", "五律"].map((g) => el("option", { value: g }, g)));
+  const kws = el("input", { placeholder: "意象/关键字（逗号分隔）", style: "min-width:160px" });
+  const fail = (d) => out.replaceChildren(el("div", { class: "card err" }, errText(d.error)));
+  const run = async () => {
+    out.replaceChildren(el("div", { class: "card" }, "运行 harness…"));
+    const m = mode.value;
+    if (m === "analyze") {
+      const d = await api.post("/api/nesy/analyze", ref.value ? { poem_ref: ref.value } : { text: text.value });
+      if (d.error) return fail(d);
+      const ch = d.channels || {}, st = ch.statistical || {}, emo = (ch.semantic || {}).emotion || {};
+      show(out,
+        el("div", { class: "card" }, el("h3", {}, "分层报告", el("span", { class: "dim" },
+          d.verification && d.verification.passed ? "　✓ 引用/论断核验通过" : "　⚠ 核验未通过")), answerBlock(d.narrative)),
+        nesyCoupling(d.coupling),
+        el("div", { class: "grid2" },
+          el("div", { class: "card" }, el("h3", {}, "统计：逐句意外度（字均 bit，KN 语言模型）"),
+            (st.line_log2p_per_char || []).map((v, i) => el("div", { class: "kv" }, `第${i + 1}句 ${(-v).toFixed(2)}`,
+              el("div", { class: "bar neg", style: `width:${Math.min(60, -v * 5) + 2}%` })))),
+          el("div", { class: "card" }, el("h3", {}, "语义：多通道情感融合"),
+            Object.entries(emo.channels || {}).map(([k, dist]) => el("div", { class: "kv" },
+              `${k}：${Object.entries(dist).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([e, p]) => `${e} ${p.toFixed ? p.toFixed(2) : p}`).join("，")}`)),
+            el("div", { class: "kv" }, el("b", {}, `融合：${emo.top || "—"}`), `　${emo.agreement || ""}`))),
+        el("div", { class: "card" }, el("h3", {}, "元认知"), (d.metacognition.uncertainty_flags || []).map((f) => el("div", { class: "kv" }, "⚠ " + f)),
+          el("div", { class: "kv" }, d.metacognition.action)),
+        nesyTrace(d.harness));
+    } else if (m === "compose") {
+      const d = await api.post("/api/nesy/compose", { genre: genre.value, theme: ref.value, keywords: kws.value });
+      if (d.error || d.blocked) return d.blocked ? out.replaceChildren(el("div", { class: "card err" }, d.notice)) : fail(d);
+      const b = d.best || {};
+      show(out,
+        el("div", { class: "card dim" }, esc(d.declaration)),
+        el("div", { class: "card" }, el("h3", {}, `${d.genre}·${d.program.qishi}·平水韵「${d.rhyme_bu}」部`),
+          d.poem ? vpoem(d.poem) : el("div", { class: "err" }, "无合格候选"),
+          el("div", { class: "kv" }, (b.verdicts || []).map((v) => (v.passed ? "✓ " : "✗ ") + v.summary).join("　")),
+          el("div", { class: "kv" }, `诗性能量 ${b.energy ? b.energy.poeticity : "—"}　软逻辑 ${b.soft_logic ?? "—"}　候选 ${d.n_hard_pass}/${d.n_candidates} 过硬约束　神经槽 ${d.neural_slot}`),
+          el("div", { class: "kv" }, "约束谱：" + d.program.lines.map((l) => l.marks).join("　"))),
+        (d.alternatives || []).length ? el("div", { class: "card" }, el("h3", {}, "备选"),
+          d.alternatives.map((a) => el("div", { class: "kv kai" }, a.lines.join("，") + `　（诗性 ${a.energy.poeticity}）`))) : null,
+        el("div", { class: "card dim" }, esc(d.note)), nesyTrace(d.harness));
+    } else if (m === "critique") {
+      const lines = text.value.split(/[\n，。,.]+/).map((x) => x.trim()).filter(Boolean);
+      const d = await api.post("/api/nesy/critique", { lines });
+      if (d.error) return fail(d);
+      show(out,
+        el("div", { class: "card dim" }, esc(d.declaration)),
+        el("div", { class: "card" }, el("h3", {}, `体裁：${d.genre}`),
+          (d.verdicts || []).map((v) => el("div", { class: "kv" }, (v.passed ? "✓ " : "✗ ") + v.summary)),
+          (d.suggestions || []).map((x) => el("div", { class: "kv" }, `第${x.line}句　${x.before} → ${x.after}　（` +
+            x.changes.map((c) => `${c.from}→${c.to}：${c.reason}`).join("；") + "）"))),
+        el("div", { class: "card" }, answerBlock(d.narrative)), nesyCoupling(d.coupling), nesyTrace(d.harness));
+    } else if (m === "char") {
+      const d = await api.post("/api/nesy/char", { char: ref.value });
+      if (d.error) return fail(d);
+      show(out, el("div", { class: "grid2" },
+        el("div", { class: "card" }, el("h3", {}, `「${d.char}」音韵（B·广韵）`),
+          d.phonetic.readings.map((r) => el("div", { class: "kv" }, Object.entries(r).map(([k, v]) => `${k}:${v}`).join("　")))),
+        el("div", { class: "card" }, el("h3", {}, "语义近邻（B·PPMI）"),
+          el("div", { class: "kv kai" }, d.semantic.neighbors.map((x) => `${x.char}(${x.sim})`).join("　"))),
+        el("div", { class: "card" }, el("h3", {}, "语言"), el("div", { class: "kv" }, `词类 ${d.linguistic.category}（${d.linguistic.via}，${d.linguistic.confidence}）`),
+          el("div", { class: "dim" }, d.linguistic.note)),
+        el("div", { class: "card" }, el("h3", {}, "统计"), el("div", { class: "kv" }, `语料频次 ${d.statistical.corpus_freq}`),
+          d.statistical.position_preference.map((p) => el("div", { class: "kv" }, `${p.line_len}言偏好第${p.preferred_pos}字`)),
+          el("div", { class: "kv kai" }, "常见后继：" + d.statistical.top_successors.join("")))));
+    } else {
+      const d = await api.get("/api/nesy/models");
+      if (d.error) return fail(d);
+      const ab = (d.energy || {}).ablation || {};
+      const ef = d.emotion_fusion || {};
+      show(out,
+        el("div", { class: "card" }, el("h3", {}, `能量模型通道消融（留出 AUC，n_test=${(d.energy || {}).n_test}）`),
+          el("table", {}, el("tr", {}, el("th", {}, "配置"), el("th", {}, "特征数"), el("th", {}, "AUC")),
+            Object.entries(ab).map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", {}, v.n_features), el("td", {}, v.auc))))),
+        el("div", { class: "card" }, el("h3", {}, "情感融合（留出准确率）"),
+          Object.entries(ef.heldout_accuracy || {}).map(([k, v]) => el("div", { class: "kv" }, `${k}：${v.accuracy}（对数似然 ${v.mean_log_lik}）`)),
+          el("div", { class: "kv" }, `多数类基线 ${ef.majority_baseline}`)),
+        el("div", { class: "card" }, el("h3", {}, "文体归属（留出）"),
+          el("div", { class: "kv" }, `准确率 ${d.style.heldout.accuracy}　宏召回 ${d.style.heldout.macro_recall}`)),
+        el("div", { class: "card dim" }, esc((d.energy || {}).protocol || "")));
+    }
+  };
+  const sync = () => {
+    const m = mode.value;
+    genre.style.display = kws.style.display = m === "compose" ? "" : "none";
+    text.style.display = (m === "analyze" || m === "critique") ? "" : "none";
+    ref.style.display = m === "critique" || m === "models" ? "none" : "";
+    ref.placeholder = { analyze: "《春望》@杜甫 或 poem_id；或在下方贴诗稿", compose: "主题，如：秋夜思乡", char: "单字，如：愁" }[m] || "";
+  };
+  mode.addEventListener("change", sync);
+  ref.addEventListener("keydown", (ev) => { if (ev.key === "Enter") run().catch((e) => out.replaceChildren(el("div", { class: "card err" }, String(e)))); });
+  main.replaceChildren(el("h2", {}, "神经符号工坊（音韵×语义×语言×统计 四通道 · 能量×软逻辑 双系统耦合）"),
+    el("div", { class: "row" }, mode, ref, genre, kws,
+      el("button", { class: "go", onclick: () => run().catch((e) => out.replaceChildren(el("div", { class: "card err" }, String(e)))) }, "运行")),
+    text, out);
+  sync();
+};
+
 views.rhyme = async (main) => {
   const input = el("input", { placeholder: "单字，如：天 / 秋 / 愁", maxlength: "2" });
   const out = el("div", {});
