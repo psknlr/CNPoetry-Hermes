@@ -40,6 +40,7 @@ _SPECIALISTS = {
     "ComparisonAnalyst": {"cn": "比较专家", "tool": "poetry_differential"},
     "GlossAnalyst": {"cn": "训诂专家", "tool": "poetry_gloss"},
     "IntertextAnalyst": {"cn": "互文专家", "tool": "poetry_intertext"},
+    "NeSyAnalyst": {"cn": "神经符号专家", "tool": "poetry_nesy_analyze"},
 }
 
 
@@ -92,6 +93,9 @@ class Council:
         if re.search(r"化用|袭用|互文|用典|出处相近|相似", q) and titles:
             plan["specialists"].append("IntertextAnalyst")
             plan["facets"].append("intertext")
+        if titles and re.search(r"声情|音韵|双声|叠韵|诗眼|诗性|节奏|神经符号|耦合|统计|文体归属|多通道", q):
+            plan["specialists"].append("NeSyAnalyst")
+            plan["facets"].append("neuro_symbolic")
         if re.search(r"是谁|哪个朝代|作者是|几句|什么体裁", q):
             plan["intent"] = "fact"
         # 无实体命中时不注入默认专家：宁可只靠取证员检索，
@@ -114,6 +118,8 @@ class Council:
         if name == "GlossAnalyst":
             return {"chars": ent.get("gloss_chars", "")}
         if name == "IntertextAnalyst":
+            return {"poem_ref": f"《{ent['titles'][0]}》"} if ent.get("titles") else {"text": question}
+        if name == "NeSyAnalyst":
             return {"poem_ref": f"《{ent['titles'][0]}》"} if ent.get("titles") else {"text": question}
         return {}
 
@@ -155,6 +161,17 @@ class Council:
             claim = f"检出 {n} 组逐字互文（重出/袭用/化用）"
             warrants = ["5-gram 逐字对齐，方向按朝代先后判定"]
             falsifiers = ["同源套语（疑共源标记）不构成直接承继证据"]
+        elif name == "NeSyAnalyst" and result.get("nesy") == "analyze":
+            en = result.get("energy") or {}
+            dp = result.get("dual_process") or {}
+            claim = (f"《{(result.get('poem') or {}).get('title', '')}》System1 诗性 {en.get('poeticity')}，"
+                     f"System2 规则满足度 {(result.get('soft_logic') or {}).get('satisfaction')}："
+                     f"{dp.get('verdict', '')}")
+            auc = ((result.get("harness_trace") or {}).get("models") or {}).get("energy_auc_heldout")
+            warrants = ["四通道特征（音韵/语义/语言/统计）经能量模型与软逻辑双系统耦合",
+                        f"能量模型在训练前预留的留出集上 AUC {auc}（真诗 vs 五类扰动）"]
+            falsifiers = ["能量模型仅以近体诗训练，越域作品的诗性分不可比",
+                          "声情关联为语料统计共现，非因果；情感通道分歧大时结论待复核"]
         elif name == "ComparisonAnalyst" and result.get("contrast"):
             claim = "逐轴对比完成（体裁/意象/题材/情感/互文）"
             warrants = ["各轴均由确定性计量或已审核规则支撑"]

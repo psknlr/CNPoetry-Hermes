@@ -138,6 +138,64 @@ class ToolRegistry:
             lambda lines=None: __import__("hermes_poetry.apps.compose", fromlist=["check_draft"])
                 .check_draft(lines or []), required=["lines"])
 
+        # ── 神经-符号耦合（nesy）：四通道感知 × 能量/软逻辑耦合 × 约束生成 ──
+        add("poetry_nesy_analyze",
+            "神经-符号耦合分析：音韵（广韵声纽/摄/韵尾、声情关联）×语义（PPMI、情感融合）×"
+            "语言（节奏切分、对仗）×统计（KN语言模型、文体归属）四通道感知，"
+            "System1 能量判别 + System2 软逻辑规则双系统裁决。poem_ref 或 text 二选一。",
+            {"poem_ref": {"type": "string"}, "text": {"type": "string"}},
+            self._nesy_analyze)
+        add("poetry_nesy_compose",
+            "神经-符号约束创作（今人拟作）：格律约束程序→符号掩码集束解码→验证器栈→最小编辑修复→能量重排。",
+            {"genre": {"type": "string"}, "theme": {"type": "string"},
+             "keywords": {"type": "array"}, "rhyme_char": {"type": "string"},
+             "qishi": {"type": "string"}},
+            self._nesy_compose)
+        add("poetry_nesy_critique",
+            "神经-符号诊稿：对用户草稿做格律/押韵/原创性验证与四通道诊断，给最小编辑修改建议（不改原稿）。",
+            {"lines": {"type": "array"}, "genre": {"type": "string"}},
+            self._nesy_critique, required=["lines"])
+        add("poetry_nesy_optimize",
+            "神经-符号迭代优化：评审（硬约束+诗性/规则/主题/典型度/新颖度）→带坐标的文本梯度→"
+            "本地算子（UCB 自适应）或大模型（OPRO 式历史轨迹）提议→验证器守门→约束支配选择，多轮直至停滞。"
+            "给 lines 为润色模式（改动比例受限，只出建议稿）；否则按 genre/theme 创作后迭代。",
+            {"genre": {"type": "string"}, "theme": {"type": "string"}, "keywords": {"type": "array"},
+             "lines": {"type": "array"}, "rounds": {"type": "integer", "minimum": 1, "maximum": 12},
+             "rhyme_char": {"type": "string"}},
+            self._nesy_optimize)
+        add("poetry_nesy_char",
+            "字的四通道档案：广韵音系（声纽/摄/等/开合/韵尾）、PPMI 语义近邻、词类范畴、位置偏好与常见后继字。",
+            {"char": {"type": "string"}, "k": {"type": "integer", "minimum": 3, "maximum": 30}},
+            self._nesy_char, required=["char"])
+
+    def _nesy(self):
+        from ..nesy.harness import get_harness
+        return get_harness()
+
+    def _nesy_analyze(self, poem_ref="", text="") -> Dict:
+        if not poem_ref and not text:
+            return self.engine.err("MISSING_ARG", "需提供 poem_ref 或 text")
+        from ..nesy.harness import compact
+        return compact(self._nesy().analyze(ref=poem_ref, text=text))
+
+    def _nesy_compose(self, genre="七绝", theme="", keywords=None, rhyme_char="", qishi="") -> Dict:
+        from ..nesy.harness import compact
+        return compact(self._nesy().compose(genre, theme, keywords or [], rhyme_char, qishi))
+
+    def _nesy_critique(self, lines=None, genre="") -> Dict:
+        from ..nesy.harness import compact
+        return compact(self._nesy().critique(lines or [], genre))
+
+    def _nesy_optimize(self, genre="", theme="", keywords=None, lines=None, rounds=None,
+                       rhyme_char="") -> Dict:
+        from ..nesy.harness import compact
+        from ..nesy.optimizer import make_config
+        return compact(self._nesy().optimize(genre, theme, keywords or [], draft=lines or None,
+                                             rhyme_char=rhyme_char, config=make_config(rounds=rounds)))
+
+    def _nesy_char(self, char="", k=10) -> Dict:
+        return self._nesy().char_profile(char, k)
+
     def _allusion(self, text="", poem_ref="") -> Dict:
         from ..induce.allusions import detect_allusions
         if poem_ref:
