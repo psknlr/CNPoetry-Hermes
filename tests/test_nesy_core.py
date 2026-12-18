@@ -181,8 +181,91 @@ class TestReservedSplit(unittest.TestCase):
         self.assertEqual(folds, {0, 1})
 
 
+class TestOptimizerPrimitives(unittest.TestCase):
+    """迭代优化的纯逻辑部件：选择键、算子老虎机、大模型输出解析、元提示、参数收口。"""
+
+    def test_constraint_domination_key(self):
+        from hermes_poetry.nesy.optimizer import Evaluation
+        feas_low = Evaluation(["甲"], True, 0, 0.3, {})
+        feas_high = Evaluation(["乙"], True, 0, 0.9, {})
+        infeas_hi = Evaluation(["丙"], False, 1, 0.99, {})
+        infeas_more = Evaluation(["丁"], False, 3, 0.99, {})
+        order = sorted([infeas_more, feas_low, infeas_hi, feas_high], key=lambda e: e.key())
+        self.assertEqual([e.lines[0] for e in order], ["乙", "甲", "丙", "丁"])
+
+    def test_bandit_explores_then_exploits(self):
+        from hermes_poetry.nesy.optimizer import OperatorBandit
+        b = OperatorBandit(["a", "b", "c"])
+        b.update("a", 0.0)
+        b.update("a", 0.0)
+        # 未试过的臂 UCB 更高（探索）
+        self.assertGreater(b.ucb("b"), b.ucb("a"))
+        for _ in range(3):
+            b.update("b", 0.2)
+            b.update("c", -1.0)       # 负增益（不合律）按 0 记，不倒扣
+        self.assertGreater(b.mean("b"), b.mean("c"))
+        self.assertEqual(b.stats()["b"]["improved"], 3)
+        self.assertEqual(b.stats()["c"]["improved"], 0)
+
+    def test_parse_llm_revisions(self):
+        from hermes_poetry.nesy.optimizer import parse_llm_revisions
+        txt = ('好的：{"candidates": [{"lines": ["山光悦鸟性，", "潭影空人心。"], "rationale": "改第二句"},'
+               ' ["万籁此俱寂", "但余钟磬音"]]}')
+        out = parse_llm_revisions(txt, 2, 5)
+        self.assertEqual(out[0], (["山光悦鸟性", "潭影空人心"], "改第二句"))
+        self.assertEqual(out[1][0], ["万籁此俱寂", "但余钟磬音"])
+        self.assertEqual(parse_llm_revisions("抱歉，无法完成。", 4, 7), [])
+
+    def test_optimization_prompt_is_opro_style(self):
+        from hermes_poetry.nesy.optimizer import Evaluation, optimization_prompt
+        prog = compile_program("七绝", "仄起入韵", "阳")
+        lo = Evaluation(["低分方案甲乙丙"], True, 0, 0.41, {"poeticity": 0.4})
+        hi = Evaluation(["高分方案甲乙丙"], True, 0, 0.83, {"poeticity": 0.8})
+        p = optimization_prompt(prog, "秋思", ["月"], ["霜", "乡"], [lo, hi], "- 第3句过于熟套", n=2,
+                                reference=["原稿第一句七字"], max_edit_ratio=0.3)
+        self.assertLess(p.index("低分方案"), p.index("高分方案"))   # 轨迹按分升序
+        self.assertIn("第3句过于熟套", p)
+        self.assertIn("今人拟作", p)
+        self.assertIn("30%", p)
+        self.assertIn('"candidates"', p)
+        for ln in prog["lines"]:
+            self.assertIn(ln["marks"], p)
+
+    def test_llm_reviser_budget_and_errors(self):
+        from hermes_poetry.nesy.optimizer import LLMReviser
+
+        class Res:
+            content = '{"candidates": [{"lines": ["一二三四五六七"]}]}'
+
+        class Flaky:
+            backend = "fake"
+            n = 0
+
+            def chat(self, messages, **kw):
+                Flaky.n += 1
+                if Flaky.n == 2:
+                    raise RuntimeError("timeout")
+                return Res()
+
+        r = LLMReviser(Flaky(), max_calls=3)
+        outs = [r.propose("p", 4, 7) for _ in range(5)]
+        self.assertEqual(r.calls, 3)                 # 预算硬上限
+        self.assertEqual(r.errors, 1)                # 异常不外抛
+        self.assertEqual(sum(len(o) for o in outs), 2)
+        self.assertEqual(r.stats()["name"], "llm:fake")
+
+    def test_make_config_clamps(self):
+        from hermes_poetry.nesy.optimizer import make_config
+        c = make_config(rounds=999, max_edit_ratio=5, llm_policy="bogus", max_llm_calls=-3)
+        self.assertEqual(c.max_rounds, 12)
+        self.assertEqual(c.max_edit_ratio, 0.6)
+        self.assertEqual(c.llm_policy, "every_round")
+        self.assertEqual(c.max_llm_calls, 0)
+        self.assertFalse(make_config(guided=False).feedback_guided)
+
+
 class TestLocalRouting(unittest.TestCase):
-    NAMES = ["poetry_nesy_critique", "poetry_nesy_char", "poetry_nesy_analyze",
+    NAMES = ["poetry_nesy_critique", "poetry_nesy_char", "poetry_nesy_analyze", "poetry_nesy_optimize",
              "poetry_nesy_compose", "poetry_search", "poetry_author", "poetry_poem", "poetry_gloss"]
 
     def route(self, q):
@@ -205,6 +288,18 @@ class TestLocalRouting(unittest.TestCase):
         name, args = self.route("帮我看看这首：春风吹绿江南岸，明月何时照我还。故人一别三千里，独上高楼望远山。")
         self.assertEqual(name, "poetry_nesy_critique")
         self.assertEqual(len(args["lines"]), 4)
+
+    def test_optimize_routes(self):
+        name, args = self.route("帮我润色这首：秋风萧瑟夜难眠，独坐寒窗对月圆。万里乡关何处是，一灯孤影到天边。")
+        self.assertEqual(name, "poetry_nesy_optimize")
+        self.assertEqual(len(args["lines"]), 4)
+        name, args = self.route("写一首七律，主题春日山居，并迭代优化")
+        self.assertEqual(name, "poetry_nesy_optimize")
+        self.assertEqual(args["genre"], "七律")
+        self.assertNotIn("优化", args["theme"])
+        self.assertIn("春日山居", args["theme"])
+        # 无草稿、无创作意图的「优化」不劫持
+        self.assertNotEqual(self.route("李白的诗风如何优化理解")[0], "poetry_nesy_optimize")
 
     def test_analyze_and_char_routes(self):
         self.assertEqual(self.route("《春望》的声情与诗眼"), ("poetry_nesy_analyze", {"poem_ref": "《春望》"}))

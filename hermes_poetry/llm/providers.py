@@ -197,6 +197,7 @@ _RE_NESY_Q = re.compile(r"(?:神经符号|神经-符号|耦合|声情|音韵分�
                         r"文体归属|节奏切分|统计特征|四通道|多通道)")
 _RE_NESY_COMPOSE_Q = re.compile(r"(?:写|作|赋|来|创作)(?:一首|首)[^。？！\n]{0,12}?(五绝|七绝|五律|七律|绝句|律诗|诗)")
 _RE_NESY_CRITIQUE_Q = re.compile(r"(?:诊稿|改诗|改稿|帮我看看|帮我改|点评|诊断|修改建议|合不合律|是否合律)")
+_RE_NESY_OPT_Q = re.compile(r"(?:迭代优化|迭代|优化|打磨|润色|精修|反复修改|多轮修改)")
 _RE_NESY_CHAR_Q = re.compile(r"[「『\"‘]?([㐀-鿿])[」』\"’]?字的?(?:读音|音韵|声纽|韵部|音系|近义|语义近邻|档案)")
 _RE_GLOSS_Q = re.compile(r"(?:训诂|说文|本义|字义|([㐀-鿿])字?(?:是什么意思|的意思|何解))")
 
@@ -213,6 +214,17 @@ def _draft_lines(q: str):
         if 4 < len(cand) < 8:
             return cand[:4]
     return []
+
+
+def _compose_args(q: str, g: str) -> Dict:
+    """创作类问题 → (体裁, 主题, 意象)：「」内为意象，其余去掉功能词后作主题。"""
+    genre = g if g in ("五绝", "七绝", "五律", "七律") else ("七律" if g == "律诗" else "七绝")
+    kws = re.findall(r"[「『]([㐀-鿿]{1,2})[」』]", q)
+    theme = re.sub(r"(?:请|帮我|给我)?(?:写|作|赋|来|创作)(?:一首|首)|五绝|七绝|五律|七律|绝句|律诗|"
+                   r"迭代优化|迭代|优化|打磨|润色|精修|反复修改|多轮修改|并且|然后|再|"
+                   r"诗|关于|有关|为题|主题|意象|用|含|[的以和与，。！？、：:\s]", "",
+                   re.sub(r"[「『][^」』]*[」』]", "", q))
+    return {"genre": genre, "theme": theme[:16], "keywords": kws[:3]}
 
 
 class LocalProvider:
@@ -264,7 +276,14 @@ class LocalProvider:
 
         titles = re.findall(r"[《〈]([^》〉]{1,20})[》〉]", q)
         title = titles[0] if titles else None
-        # 神经-符号耦合路由：诊稿（含成句草稿）> 字档案 > 带题名的耦合分析 > 创作
+        # 神经-符号耦合路由：迭代优化 > 诊稿（含成句草稿）> 字档案 > 带题名的耦合分析 > 创作
+        wm = _RE_NESY_COMPOSE_Q.search(q)
+        if "poetry_nesy_optimize" in names and _RE_NESY_OPT_Q.search(q) and not title:
+            draft = _draft_lines(q)
+            if draft:
+                return call("poetry_nesy_optimize", {"lines": draft})
+            if wm:
+                return call("poetry_nesy_optimize", _compose_args(q, wm.group(1)))
         if "poetry_nesy_critique" in names and _RE_NESY_CRITIQUE_Q.search(q):
             draft = _draft_lines(q)
             if draft:
@@ -278,16 +297,8 @@ class LocalProvider:
             draft = _draft_lines(q)
             if draft:
                 return call("poetry_nesy_analyze", {"text": "\n".join(draft)})
-        wm = _RE_NESY_COMPOSE_Q.search(q)
         if wm and not title and "poetry_nesy_compose" in names:
-            g = wm.group(1)
-            genre = g if g in ("五绝", "七绝", "五律", "七律") else \
-                ("七律" if g == "律诗" else "七绝")
-            kws = re.findall(r"[「『]([㐀-鿿]{1,2})[」』]", q)
-            theme = re.sub(r"(?:请|帮我|给我)?(?:写|作|赋|来|创作)(?:一首|首)|五绝|七绝|五律|七律|绝句|律诗|"
-                           r"诗|关于|有关|为题|主题|意象|用|含|[的以和与，。！？、：:\s]", "",
-                           re.sub(r"[「『][^」』]*[」』]", "", q))
-            return call("poetry_nesy_compose", {"genre": genre, "theme": theme[:16], "keywords": kws[:3]})
+            return call("poetry_nesy_compose", _compose_args(q, wm.group(1)))
         # 多题名或题名+对比意图 → 对比工具优先（单题名短路会吞掉对比问题）
         if len(titles) >= 2 or (title and _RE_DIFF_Q.search(q)):
             return call("poetry_differential", {"poem_refs": [f"《{t}》" for t in titles[:3]]}
@@ -504,6 +515,33 @@ def _render_nesy(p: Dict) -> str:
                 + (f"律则初筛：{rules}（初筛，拗救不判）。" if rules else "") + "\n"
                 + (f"最小编辑建议（供参考）：\n{sug_s}\n" if sug_s else "")
                 + p.get("narrative", "") + tail)
+    if kind == "optimize":
+        init, best, imp = p.get("initial") or {}, p.get("best") or {}, p.get("improvement") or {}
+        polish = p.get("mode") == "polish"
+        head = (f"{p.get('declaration','')}\n{p.get('genre')}·{p.get('qishi')}·平水韵{p.get('rhyme_bu')}部"
+                f"（{'润色' if polish else '创作'}模式，{len(p.get('trajectory', [])) - 1} 轮，"
+                f"评测 {p.get('n_evaluations')} 次，停止：{p.get('stop_reason')}）")
+        before = "／".join(init.get("lines") or [])
+        after = "\n".join(p.get("optimized") or [])
+        comp = "；".join(f"{k} {v:+.3f}" for k, v in (imp.get("components") or {}).items() if abs(v) >= 0.005)
+        lin = "\n".join(f"- {x}" for x in (p.get("lineage") or [])[:8])
+        traj = " → ".join(f"{r['best_fitness']}" for r in p.get("trajectory", []))
+        left = "；".join((p.get("remaining_findings") or [])[:3])
+        llm = p.get("llm")
+        llm_s = (f"大模型：{llm['calls']} 次调用，候选 {llm['proposed']}，修复后合律 {llm['feasible_after_repair']}"
+                 f"（{p.get('llm_downgrade') or '未降级'}）" if llm else "大模型未接入：本地修订器（离线确定性）")
+        ops = "、".join(f"{k} {v}" for k, v in (p.get("operators") or {}).items())
+        return (f"{head}\n{'原稿' if polish else '单次生成最优'}：{before}"
+                f"（评审 {init.get('fitness')}{'' if init.get('feasible') else '，不合律'}）\n"
+                f"{'修改建议稿' if polish else '迭代后'}（评审 {best.get('fitness')}，"
+                f"{'合律' if p.get('feasible') else '仍有硬约束违例'}）：\n{after}\n"
+                f"分项变化：{comp or '—'}\n评审轨迹：{traj}\n修改谱系：\n{lin or '- （无改动）'}\n"
+                f"算子成效（改进/尝试）：{ops or '—'}；{llm_s}\n"
+                + (f"尚存问题：{left}\n" if left else "")
+                + f"旁证裁判（不参与优化）：文体古典度 {(p.get('initial_judges') or {}).get('classicality')}→"
+                  f"{(best.get('judges') or {}).get('classicality')}，4-gram 袭用率 "
+                  f"{(p.get('initial_judges') or {}).get('copy4_rate')}→{(best.get('judges') or {}).get('copy4_rate')}。"
+                + f"\n{p.get('goodhart','')}" + tail)
     if kind == "char":
         ph = (p.get("phonetic") or {}).get("readings", [])
         r0 = "；".join(f"{r.get('initial','')}母·{r.get('she','')}摄·{r.get('yun','')}韵·{r.get('tone4','')}声"

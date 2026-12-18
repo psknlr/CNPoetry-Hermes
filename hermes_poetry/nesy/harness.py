@@ -12,6 +12,7 @@
     │ act       行动：分析报告 / 神经槽提议候选（LLM 或约束解码器）            │
     │ verify    验证器栈：格律/押韵/原创性/诗性 + CitationGuard/ClaimGuard     │
     │ repair    修复：符号诊断位点 → 统计最小编辑修复（或回灌大模型重写）      │
+    │ optimize  迭代优化：评审→文本梯度→提议（本地算子/大模型）→守门→选择，多轮 │
     │ report    分层呈现（A 原文 / B 计量 / E 解释），附事件链摘要可审计重放    │
     └──────────────────────────────────────────────────────────────────────────┘
 
@@ -32,9 +33,9 @@ from ..textutil import cjk_chars, split_lines, t2s
 from .distributional import NesyModels, clean_line, get_models
 from .features import CHANNEL_CN, FeatureExtractor
 
-STAGES = ("perceive", "ground", "infer", "act", "verify", "repair", "report")
+STAGES = ("perceive", "ground", "infer", "act", "verify", "repair", "optimize", "report")
 STAGE_CN = {"perceive": "感知", "ground": "接地", "infer": "推理", "act": "行动",
-            "verify": "验证", "repair": "修复", "report": "呈现"}
+            "verify": "验证", "repair": "修复", "optimize": "迭代优化", "report": "呈现"}
 
 
 @dataclass
@@ -663,39 +664,163 @@ class NeSyHarness:
         return lines, reps
 
     # ══════════════════════════════════════════════════════════════
+    # 任务五：迭代优化（提议 × 评审 × 文本梯度 × 受控多轮）
+    # ══════════════════════════════════════════════════════════════
+    def optimize(self, genre: str = "", theme: str = "", keywords: Sequence[str] = (),
+                 draft: Optional[Sequence[str]] = None, rhyme_char: str = "", qishi: str = "",
+                 rhyme_bu: str = "", config=None) -> Dict:
+        """两种模式：
+        * compose（无草稿）：约束解码器（+大模型初稿）作初始种群，迭代提升；
+        * polish（有草稿）：以原稿为初始个体，改动比例为硬约束、忠实度为软目标；
+          结果只作「修改建议稿」，原稿不被改动。"""
+        from ..safety import intent_guard
+        from .decoder import DECLARATION
+        from .optimizer import (IterativeOptimizer, LLMReviser, LocalReviser, Objective,
+                                OptimizerConfig, feedback_text)
+        from .verifiers import GENRES, compile_program
+        cfg = config or OptimizerConfig()
+        t0 = time.time()
+        log, bb = EventLog(), Blackboard()
+        ig = intent_guard(theme)
+        if not ig["allowed"]:
+            return {"task": "optimize", "blocked": True, "notice": ig["notice"]}
+        kws = [t2s(k) for k in keywords if k]
+        theme = t2s(theme or "")
+        dec = self.decoder
+        reference: Optional[List[str]] = None
+        init: List = []
+        if draft:
+            cl = [s for s in (clean_line(x) for x in draft) if s]
+            if not cl:
+                return self.engine.err("EMPTY_DRAFT", "请提供草稿诗句（每行一句）")
+            g, qs, bu, _ = self._infer_program(cl, t2s(genre or ""), rhyme_bu)
+            if not g or not bu:
+                return self.engine.err("NOT_JINTI", "润色模式仅支持五绝/七绝/五律/七律，且须能从偶句句脚判定平水韵部")
+            program = compile_program(g, qs, bu)
+            if program["n_lines"] != len(cl) or any(len(x) != program["char_n"] for x in cl):
+                return self.engine.err("FORM_MISMATCH", f"草稿句数/字数与{g}不合，无法在同一约束程序下润色")
+            genre, mode, reference = g, "polish", cl
+            init.append((cl, "draft"))   # 不合律处由优化器守门环节生成「符号修复」子代
+            self._emit(log, "perceive", "DraftParser", f"润色模式：{g}·{qs}·{bu}部，原稿 {len(cl)} 句",
+                       {"draft": cl, "program": program["qishi"]})
+        else:
+            genre = t2s(genre or "七绝")
+            if genre not in GENRES:
+                genre = "七绝"
+            if not kws and theme:
+                m = self.engine.match(theme, top_k=1)
+                kws = [i for i in m["query"]["imagery"]][:2]
+            gen = dec.generate(genre, theme, kws, rhyme_char, qishi,
+                               poem_beam=max(cfg.population, self.config.poem_beam),
+                               line_beam=self.config.line_beam)
+            program, bu, mode = gen["program"], gen["rhyme_bu"], "compose"
+            init = [(c["lines"], "local:constrained-decoder") for c in gen["candidates"]]
+            self._emit(log, "perceive", "ThemeParser", f"创作模式：主题「{theme}」，意象 {kws}",
+                       {"theme": theme, "keywords": kws})
+        bb.add("program", "rhyme_bu", bu, "phonetic", "symbolic", "B", "平水韵")
+        bb.add("program", "qishi", program["qishi"], "phonetic", "symbolic", "B", "四起式标准谱")
+        self._emit(log, "ground", "ConstraintCompiler", f"约束程序：{genre}·{program['qishi']}·{bu}部",
+                   {"program": program})
+        anchor = theme or ("".join(reference) if reference else "")
+        obj = Objective(self, program, anchor, kws, weights=cfg.weights, reference=reference,
+                        max_edit_ratio=cfg.max_edit_ratio)
+        reviser = LocalReviser(self, program, bu, anchor, kws)
+        use_llm = self._llm_enabled() if cfg.use_llm is None else (cfg.use_llm and self._llm_enabled())
+        llm = LLMReviser(self.client, cfg.max_llm_calls if cfg.max_llm_calls is not None
+                         else self.config.max_llm_calls) if use_llm else None
+        if llm and mode == "compose":
+            init += [(ls, llm.name) for ls, _ in llm.propose_initial(program, theme, kws, dec.rhyme_chars(bu))]
+        self._emit(log, "act", "Proposers", f"初始种群 {len(init)}；提议者：本地修订器"
+                   + (f" + {llm.name}（预算 {llm.max_calls} 次）" if llm else "（大模型未接入）"),
+                   {"init": [x[0] for x in init], "origins": [x[1] for x in init]})
+
+        def on_round(row: Dict) -> None:
+            data = {k: v for k, v in row.items() if k != "t_ms"}  # 计时不进链式哈希
+            summary = (f"第{row['round']}轮：最优 {row['best_fitness']}"
+                       f"{'' if row['best_feasible'] else '（未合律）'}，"
+                       f"子代 {row['n_children']}（合律 {row['children_feasible']}）"
+                       + (f"，{row['event']}" if row.get("event") else ""))
+            self._emit(log, "optimize", "IterativeOptimizer", summary, data)
+
+        opt = IterativeOptimizer(self, obj, reviser, cfg, llm=llm, theme=theme, keywords=kws,
+                                 on_round=on_round)
+        rep = opt.run(init)
+        if rep.get("error"):
+            return self.engine.err("OPTIMIZE_FAILED", "初始种群为空（约束程序下无可解码候选）")
+        best = rep["best"]
+        self._emit(log, "verify", "VerifierStack", "；".join(best["verdicts"]),
+                   {"best": best["lines"], "feasible": best["feasible"]})
+        bb.add("best", "fitness", best["fitness"], "statistical", "hybrid", "B", "Objective")
+        bb.add("best", "feasible", best["feasible"], "symbolic", "symbolic", "B", "VerifierStack")
+        for k, v in best["scores"].items():
+            bb.add("best", f"score:{k}", v, "statistical", "hybrid", "B", "Objective")
+        if mode == "polish":
+            decl = ("【润色声明】以下为迭代优化得到的修改建议稿，原稿不被改动，采纳与否由作者决定；"
+                    "评审分只反映本系统的度量口径，不等于诗艺高下。")
+        else:
+            decl = DECLARATION
+        result = {
+            "task": "optimize", "mode": mode, "declaration": decl, "genre": genre, "theme": theme,
+            "keywords": kws, "program": program, "rhyme_bu": bu, "draft": reference,
+            "poem": best["lines"] if best["feasible"] or mode == "compose" else None,
+            **rep,
+            "feedback_on_best": feedback_text(obj, obj.evaluate(best["lines"]),
+                                              obj.diagnose(obj.evaluate(best["lines"]))),
+            "note": ("迭代优化 = 评审（硬约束 + 诗性/规则/主题/典型度/新颖度）→ 文本梯度（带坐标的诊断）"
+                     "→ 提议（本地算子由 UCB 自适应分配；大模型以 OPRO 式历史轨迹 + 文本梯度为提示）"
+                     "→ 验证器守门与符号修复 → 约束支配选择。"),
+            "goodhart": ("评审分上升只说明更符合本系统的度量口径；旁证裁判（文体古典度、4-gram 袭用率）"
+                         "不参与优化，用于检查是否在「刷分」。见 docs/NESY.md 评测 E5。"),
+        }
+        self._emit(log, "report", "NeSyHarness",
+                   f"停止：{rep['stop_reason']}；评审分 {rep['initial']['fitness']}→{best['fitness']}",
+                   {"poem": result["poem"], "lineage": [x["op"] for x in rep["lineage"]]})
+        return self._finish(result, bb, log)
+
+    # ══════════════════════════════════════════════════════════════
     # 任务三：诊稿（用户草稿：诊断 + 最小编辑修复建议，绝不静默改稿）
     # ══════════════════════════════════════════════════════════════
-    def critique(self, lines: Sequence[str], genre: str = "", rhyme_bu: str = "") -> Dict:
+    def _infer_program(self, cl: List[str], genre: str = "", rhyme_bu: str = ""):
+        """草稿 → (体裁, 起式, 韵部, 律则初筛)。体裁按句数×字数推断；起式取四式最佳拟合；
+        韵部取偶句句脚平声所属平水韵部的多数票。非近体返回空体裁。"""
         from ..extract.phonology import get_phonology, pingshui_of
-        from .verifiers import GENRES, compile_program, run_stack
+        from .verifiers import GENRES
+        char_n, n = len(cl[0]), len(cl)
+        inferred = {(5, 4): "五绝", (7, 4): "七绝", (5, 8): "五律", (7, 8): "七律"}.get((char_n, n), "")
+        genre = t2s(genre) if t2s(genre or "") in GENRES else inferred
+        if not genre:
+            return "", "", rhyme_bu, None
+        ph = get_phonology()
+        ana = ph.analyze_poem(cl, [s[-1] for s in cl[1::2]])
+        fits = ana.get("template_match") or {}
+        qishi = fits.get("best_fit") or ("仄起入韵" if char_n == 7 else "仄起不入韵")
+        screening = {"issues": ana.get("issues", []),
+                     "template_fit": {k: fits.get(k) for k in ("best_fit", "all_fits")},
+                     "note": "失粘/失对为初筛；拗救与变格不判（诚实边界）"}
+        if not rhyme_bu:
+            votes: Dict[str, int] = {}
+            for s in cl[1::2]:
+                for r in ph.char_readings(s[-1]):
+                    b = pingshui_of(r["yun"])
+                    if b and r["tone"] == "平":
+                        votes[b] = votes.get(b, 0) + 1
+            rhyme_bu = max(sorted(votes), key=lambda b: votes[b]) if votes else ""
+        return genre, qishi, rhyme_bu, screening
+
+    def critique(self, lines: Sequence[str], genre: str = "", rhyme_bu: str = "") -> Dict:
+        from .verifiers import compile_program, run_stack
         t0 = time.time()
         log, bb = EventLog(), Blackboard()
         cl = [s for s in (clean_line(x) for x in lines) if s]
         if not cl:
             return self.engine.err("EMPTY_DRAFT", "请提供草稿诗句（每行一句）")
-        char_n, n = len(cl[0]), len(cl)
-        inferred = {(5, 4): "五绝", (7, 4): "七绝", (5, 8): "五律", (7, 8): "七律"}.get((char_n, n), "")
-        genre = t2s(genre) if t2s(genre or "") in GENRES else inferred
+        genre, qishi, rhyme_bu, screening = self._infer_program(cl, genre, rhyme_bu)
         perc = self._perceive(cl)
         self._emit(log, "perceive", "FeatureExtractor", "草稿四通道感知完成", perc["features"], t0)
         out: Dict = {"task": "critique", "lines": cl, "genre": genre or "非近体（只做通用分析）",
                      "declaration": "【诊稿声明】以下为形式诊断与修改建议，采纳与否由作者决定；不改动原稿。"}
         if genre:
-            ph = get_phonology()
-            ana = ph.analyze_poem(cl, [s[-1] for s in cl[1::2]])
-            fits = ana.get("template_match") or {}
-            qishi = fits.get("best_fit") or ("仄起入韵" if char_n == 7 else "仄起不入韵")
-            out["rule_screening"] = {"issues": ana.get("issues", []),
-                                     "template_fit": {k: fits.get(k) for k in ("best_fit", "all_fits")},
-                                     "note": "失粘/失对为初筛；拗救与变格不判（诚实边界）"}
-            if not rhyme_bu:
-                votes: Dict[str, int] = {}
-                for s in cl[1::2]:
-                    for r in ph.char_readings(s[-1]):
-                        b = pingshui_of(r["yun"])
-                        if b and r["tone"] == "平":
-                            votes[b] = votes.get(b, 0) + 1
-                rhyme_bu = max(sorted(votes), key=lambda b: votes[b]) if votes else ""
+            out["rule_screening"] = screening
             program = compile_program(genre, qishi, rhyme_bu)
             verdicts = run_stack(cl, program, self.engine.poems, self.engine)
             self._emit(log, "verify", "VerifierStack",
@@ -751,7 +876,7 @@ class NeSyHarness:
     # ── 收尾：附运行记录 ──
     def _finish(self, result: Dict, bb: Blackboard, log: EventLog) -> Dict:
         result["harness"] = {
-            "architecture": "NeSy Harness：perceive→ground→infer→act→verify→repair→report",
+            "architecture": "NeSy Harness：perceive→ground→infer→act→verify→repair→(optimize)→report",
             "events": log.to_list(), "trace_digest": log.head,
             "blackboard": bb.summary(), "facts": bb.to_list(60),
             "models": {"version": self.models.meta.get("version"),
@@ -811,6 +936,28 @@ def compact(result: Dict) -> Dict:
             "alternatives": [a["lines"] for a in result.get("alternatives", [])],
             "n_candidates": result["n_candidates"], "n_hard_pass": result["n_hard_pass"],
             "neural_slot": result["neural_slot"], "note": result["note"],
+        })
+    elif task == "optimize":
+        best, init = result["best"], result["initial"]
+        out.update({
+            "declaration": result["declaration"], "mode": result["mode"], "genre": result["genre"],
+            "theme": result["theme"], "keywords": result["keywords"], "rhyme_bu": result["rhyme_bu"],
+            "qishi": result["program"]["qishi"], "draft": result.get("draft"),
+            "optimized": best["lines"], "feasible": best["feasible"],
+            "initial": {k: init[k] for k in ("lines", "feasible", "fitness", "scores")},
+            "best": {k: best[k] for k in ("fitness", "scores", "verdicts", "judges")},
+            "initial_judges": init.get("judges"),
+            "improvement": result["improvement"], "diff": result["diff"],
+            "lineage": [f"R{x['round']}·{x['op_cn']}：{x['change']}（{x['fitness']}）"
+                        for x in result["lineage"] if x["change"]],
+            "trajectory": [{k: r.get(k) for k in ("round", "best_fitness", "mean_fitness", "feasible_rate",
+                                                   "n_children", "children_feasible", "llm_calls", "event")}
+                           for r in result["trajectory"]],
+            "remaining_findings": result["remaining_findings"], "stop_reason": result["stop_reason"],
+            "operators": {k: f"{v['improved']}/{v['tried']}" for k, v in result["operator_stats"].items()
+                          if v["tried"]},
+            "llm": result.get("llm"), "llm_downgrade": result.get("llm_downgrade"),
+            "n_evaluations": result["n_evaluations"], "goodhart": result["goodhart"],
         })
     elif task == "critique":
         cp = result["coupling"]

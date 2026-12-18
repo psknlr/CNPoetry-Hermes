@@ -131,10 +131,25 @@ def main(argv=None) -> int:
     p.add_argument("--text", default="")
     p.add_argument("--genre", default="")
     p.add_argument("--full", action="store_true")
+    p = sub.add_parser("nesy-optimize", help="神经-符号迭代优化：评审→文本梯度→提议（本地算子/大模型）→守门→选择")
+    p.add_argument("lines", nargs="*", help="草稿诗句（给出即为润色模式；每句一个参数）")
+    p.add_argument("--text", default="", help="草稿全文（，。/ 分句）")
+    p.add_argument("--genre", default="", help="五绝/七绝/五律/七律（创作模式默认七绝）")
+    p.add_argument("--theme", default="")
+    p.add_argument("--keywords", default="", help="意象/关键字（逗号分隔）")
+    p.add_argument("--rhyme-char", default="")
+    p.add_argument("--rounds", type=int, default=6)
+    p.add_argument("--no-llm", action="store_true", help="即使接入了大模型也只用本地修订器")
+    p.add_argument("--llm-policy", default="", choices=["", "every_round", "on_stagnation"])
+    p.add_argument("--unguided", action="store_true", help="消融：不用文本梯度定位（随机目标）")
+    p.add_argument("--static", action="store_true", help="消融：算子等权（不用 UCB 自适应）")
+    p.add_argument("--max-edit", type=float, default=None, help="润色模式改动比例上限（默认 0.35）")
+    p.add_argument("--full", action="store_true")
     p = sub.add_parser("nesy-char", help="字的四通道档案（广韵音系/PPMI近邻/词类/位置偏好）")
     p.add_argument("char")
     p = sub.add_parser("nesy-eval", help="神经-符号耦合评测（消融/融合/约束生成/文体归属）")
     p.add_argument("--n-gen", type=int, default=12, help="约束 vs 无约束生成各多少首")
+    p.add_argument("--n-opt", type=int, default=8, help="E5 迭代优化评测的提示数（0 跳过）")
     p.add_argument("--out", default="", help="另存 JSON 报告路径")
 
     p = sub.add_parser("serve", help="Web 控制台")
@@ -259,6 +274,22 @@ def main(argv=None) -> int:
         m.save(corpus_fingerprint())
         set_models(m)
         _print(m.summary())
+    elif args.cmd == "nesy-optimize":
+        import re as _re
+        from .nesy.harness import compact, get_harness
+        from .nesy.optimizer import make_config
+        lines = args.lines or [x for x in _re.split(r"[，。！？,.\s/／]+", args.text) if x]
+        kws = [x for x in args.keywords.replace("，", ",").split(",") if x]
+        cfg = make_config(rounds=args.rounds, use_llm=False if args.no_llm else None,
+                          guided=not args.unguided, adaptive=not args.static,
+                          max_edit_ratio=args.max_edit, llm_policy=args.llm_policy)
+        res = get_harness().optimize(args.genre, args.theme, kws, draft=lines or None,
+                                     rhyme_char=args.rhyme_char, config=cfg)
+        if not args.full and not res.get("error") and not res.get("blocked"):
+            from .llm.providers import _render_nesy
+            print(_render_nesy(compact(res)))
+        else:
+            _print(res)
     elif args.cmd in ("nesy", "nesy-compose", "nesy-critique", "nesy-char"):
         from .nesy.harness import compact, get_harness
         from .textutil import split_lines
@@ -282,7 +313,7 @@ def main(argv=None) -> int:
             _print(res)
     elif args.cmd == "nesy-eval":
         from .nesy.eval import run_nesy_eval
-        rep = run_nesy_eval(engine, n_gen=args.n_gen)
+        rep = run_nesy_eval(engine, n_gen=args.n_gen, n_opt=args.n_opt)
         if args.out:
             from pathlib import Path
             Path(args.out).write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")

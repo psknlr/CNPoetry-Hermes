@@ -799,7 +799,7 @@ function nesyCoupling(cp) {
 }
 views.nesy = async (main) => {
   const out = el("div", {});
-  const mode = el("select", {}, [["analyze", "耦合分析"], ["compose", "约束创作"], ["critique", "诊稿"], ["char", "字档案"], ["models", "模型报告"]]
+  const mode = el("select", {}, [["analyze", "耦合分析"], ["compose", "约束创作"], ["optimize", "迭代优化"], ["critique", "诊稿"], ["char", "字档案"], ["models", "模型报告"]]
     .map(([v, t]) => el("option", { value: v }, t)));
   const ref = el("input", { placeholder: "《春望》@杜甫 或 poem_id；或在下方贴诗稿", style: "flex:1" });
   const text = el("textarea", { rows: "4", placeholder: "诗稿（每行一句）", style: "width:100%" });
@@ -842,6 +842,46 @@ views.nesy = async (main) => {
         (d.alternatives || []).length ? el("div", { class: "card" }, el("h3", {}, "备选"),
           d.alternatives.map((a) => el("div", { class: "kv kai" }, a.lines.join("，") + `　（诗性 ${a.energy.poeticity}）`))) : null,
         el("div", { class: "card dim" }, esc(d.note)), nesyTrace(d.harness));
+    } else if (m === "optimize") {
+      const lines = text.value.split(/[\n，。,.]+/).map((x) => x.trim()).filter(Boolean);
+      const body = lines.length ? { lines, theme: ref.value } : { genre: genre.value, theme: ref.value, keywords: kws.value };
+      out.replaceChildren(el("div", { class: "card" }, "迭代优化中（评审→文本梯度→提议→守门→选择）…"));
+      const d = await api.post("/api/nesy/optimize", body);
+      if (d.error || d.blocked) return d.blocked ? out.replaceChildren(el("div", { class: "card err" }, d.notice)) : fail(d);
+      const ini = d.initial || {}, best = d.best || {}, polish = d.mode === "polish";
+      const marked = (a, b) => b.map((ln, i) => el("div", { class: "kai" }, [...ln].map((c, j) =>
+        (a[i] || "")[j] !== c ? el("b", { style: "color:var(--accent,#b0413e)" }, c) : c)));
+      const comp = Object.keys(best.scores || {}).map((k) => el("tr", {}, el("td", {}, k),
+        el("td", {}, (ini.scores || {})[k] ?? "—"), el("td", {}, best.scores[k]),
+        el("td", {}, ((best.scores[k] || 0) - ((ini.scores || {})[k] || 0)).toFixed(3))));
+      const maxF = Math.max(0.01, ...(d.trajectory || []).map((r) => r.best_fitness));
+      const ops = Object.entries(d.operator_stats || {}).filter(([, v]) => v.tried);
+      const lj = d.llm;
+      show(out,
+        el("div", { class: "card dim" }, esc(d.declaration)),
+        el("div", { class: "grid2" },
+          el("div", { class: "card" }, el("h3", {}, `${polish ? "原稿" : "单次生成最优"}　评审 ${ini.fitness}${ini.feasible ? "" : "（不合律）"}`),
+            vpoem(ini.lines || []), el("div", { class: "kv dim" }, (ini.verdicts || []).join("　"))),
+          el("div", { class: "card" }, el("h3", {}, `${polish ? "修改建议稿" : "迭代后"}　评审 ${best.fitness}${best.feasible ? "" : "（仍有违例）"}`),
+            marked(ini.lines || [], best.lines || []), el("div", { class: "kv dim" }, (best.verdicts || []).join("　")))),
+        el("div", { class: "grid2" },
+          el("div", { class: "card" }, el("h3", {}, `评审轨迹（停止：${d.stop_reason}；评测 ${d.n_evaluations} 次）`),
+            (d.trajectory || []).map((r) => el("div", { class: "kv" }, `R${r.round}　最优 ${r.best_fitness}　均值 ${r.mean_fitness}　子代 ${r.n_children}（合律 ${r.children_feasible}）${r.event ? "　" + r.event : ""}`,
+              el("div", { class: "bar pos", style: `width:${r.best_fitness / maxF * 60 + 2}%` })))),
+          el("div", { class: "card" }, el("h3", {}, "分项（0–1）"),
+            el("table", {}, el("tr", {}, el("th", {}, "分项"), el("th", {}, "前"), el("th", {}, "后"), el("th", {}, "Δ")), comp),
+            el("div", { class: "kv" }, `旁证裁判（不参与优化）：古典度 ${(ini.judges || {}).classicality ?? "—"}→${(best.judges || {}).classicality ?? "—"}　4-gram 袭用率 ${(ini.judges || {}).copy4_rate ?? "—"}→${(best.judges || {}).copy4_rate ?? "—"}`))),
+        el("div", { class: "card" }, el("h3", {}, "修改谱系（谁提议、谁修复）"),
+          (d.lineage || []).map((x) => el("div", { class: "kv" }, `R${x.round}　〔${x.op_cn}〕${x.origin}　${x.change || "初始"}　→ ${x.fitness}${x.feasible ? "" : "（不合律）"}`))),
+        el("div", { class: "grid2" },
+          el("div", { class: "card" }, el("h3", {}, "算子自适应（UCB）"),
+            el("table", {}, el("tr", {}, el("th", {}, "算子"), el("th", {}, "尝试"), el("th", {}, "改进"), el("th", {}, "平均增益")),
+              ops.map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", {}, v.tried), el("td", {}, v.improved), el("td", {}, v.mean_gain))))),
+          el("div", { class: "card" }, el("h3", {}, "大模型与尚存问题"),
+            el("div", { class: "kv" }, lj ? `${lj.name}：调用 ${lj.calls}/${lj.max_calls}，候选 ${lj.proposed}，修复后合律 ${lj.feasible_after_repair}，刷新最优 ${lj.improved_best} 次` : "大模型未接入：本地修订器（离线确定性）"),
+            d.llm_downgrade ? el("div", { class: "kv err" }, d.llm_downgrade) : null,
+            (d.remaining_findings || []).map((f) => el("div", { class: "kv" }, "· " + f)))),
+        el("div", { class: "card dim" }, esc(d.note) + " " + esc(d.goodhart)), nesyTrace(d.harness));
     } else if (m === "critique") {
       const lines = text.value.split(/[\n，。,.]+/).map((x) => x.trim()).filter(Boolean);
       const d = await api.post("/api/nesy/critique", { lines });
@@ -885,10 +925,11 @@ views.nesy = async (main) => {
   };
   const sync = () => {
     const m = mode.value;
-    genre.style.display = kws.style.display = m === "compose" ? "" : "none";
-    text.style.display = (m === "analyze" || m === "critique") ? "" : "none";
+    genre.style.display = kws.style.display = (m === "compose" || m === "optimize") ? "" : "none";
+    text.style.display = (m === "analyze" || m === "critique" || m === "optimize") ? "" : "none";
+    text.placeholder = m === "optimize" ? "可选：贴草稿（每行一句）即为润色模式；留空则按主题创作后迭代" : "诗稿（每行一句）";
     ref.style.display = m === "critique" || m === "models" ? "none" : "";
-    ref.placeholder = { analyze: "《春望》@杜甫 或 poem_id；或在下方贴诗稿", compose: "主题，如：秋夜思乡", char: "单字，如：愁" }[m] || "";
+    ref.placeholder = { analyze: "《春望》@杜甫 或 poem_id；或在下方贴诗稿", compose: "主题，如：秋夜思乡", optimize: "主题，如：秋夜思乡", char: "单字，如：愁" }[m] || "";
   };
   mode.addEventListener("change", sync);
   ref.addEventListener("keydown", (ev) => { if (ev.key === "Enter") run().catch((e) => out.replaceChildren(el("div", { class: "card err" }, String(e)))); });

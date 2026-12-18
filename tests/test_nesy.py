@@ -119,6 +119,131 @@ class TestNeSyHarness(unittest.TestCase):
         self.assertFalse(all(passes))
 
 
+class _FakeLLM:
+    """确定性的「大模型」替身：读 OPRO 元提示里的历史轨迹，交叉高分与低分方案的半篇作为修订候选。"""
+    available = True
+    backend = "fake"
+
+    def __init__(self, bad: bool = False):
+        self.bad = bad
+        self.tasks = []
+
+    def chat(self, messages, json_mode=False, task=None, **kw):
+        import json as _json
+        import re as _re
+
+        class Res:
+            pass
+        self.tasks.append(task)
+        res = Res()
+        prompt = messages[-1]["content"]
+        if self.bad:   # 句字数错误：无法修复，用于触发信任降级
+            res.content = _json.dumps({"candidates": [{"lines": ["太短"] * 4, "rationale": "坏"}]})
+            return res
+        if task != "nesy_optimize":
+            res.content = "（无初稿）"
+            return res
+        hist = [ln.strip().split("／") for ln in prompt.split("\n") if "／" in ln and ln.startswith("  ")]
+        cands = []
+        if len(hist) >= 2:
+            hi, lo = hist[-1], hist[0]
+            h = len(hi) // 2
+            cands = [{"lines": hi[:h] + lo[h:], "rationale": "保留高分前半"},
+                     {"lines": lo[:h] + hi[h:], "rationale": "保留高分后半"}]
+        res.content = _json.dumps({"candidates": cands}, ensure_ascii=False)
+        return res
+
+    def synthesize(self, *a, **k):
+        return ""
+
+
+class TestIterativeOptimizer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.h = _harness()
+
+    def _cfg(self, **kw):
+        from hermes_poetry.nesy.optimizer import OptimizerConfig
+        base = dict(max_rounds=3, use_llm=False)
+        base.update(kw)
+        return OptimizerConfig(**base)
+
+    def test_compose_mode_improves_monotonically_and_stays_feasible(self):
+        from hermes_poetry.nesy.verifiers import hard_pass, run_stack
+        r = self.h.optimize("七绝", "秋夜思乡", config=self._cfg())
+        self.assertIn("今人拟作", r["declaration"])
+        self.assertEqual(r["mode"], "compose")
+        self.assertTrue(r["best"]["feasible"])
+        self.assertTrue(hard_pass(run_stack(r["best"]["lines"], r["program"], self.h.engine.poems,
+                                            self.h.engine)))
+        self.assertGreaterEqual(r["best"]["fitness"] + 1e-9, r["initial"]["fitness"])
+        bests = [row["best_fitness"] for row in r["trajectory"]]
+        self.assertEqual(bests, sorted(bests))          # 精英保留：最优分不倒退
+        self.assertEqual(r["lineage"][0]["op"], "init")
+        self.assertIn("optimize", [e["stage"] for e in r["harness"]["events"]])
+        self.assertIn("goodhart", r)
+        self.assertIsNotNone(r["guard_floor"])
+        self.assertGreaterEqual(r["best"]["scores"]["poeticity"] + 1e-9, r["guard_floor"] - 0.05)
+
+    def test_deterministic_offline(self):
+        a = self.h.optimize("五绝", "江南雨景", config=self._cfg(max_rounds=2))
+        b = self.h.optimize("五绝", "江南雨景", config=self._cfg(max_rounds=2))
+        self.assertEqual(a["best"]["lines"], b["best"]["lines"])
+        self.assertEqual(a["harness"]["trace_digest"], b["harness"]["trace_digest"])
+
+    def test_polish_respects_budget_and_never_mutates_draft(self):
+        draft = ["秋风萧瑟夜难眠", "独坐寒窗对月圆", "万里乡关何处是", "一灯孤影到天边"]
+        keep = list(draft)
+        r = self.h.optimize(draft=draft, config=self._cfg(max_edit_ratio=0.2))
+        self.assertEqual(draft, keep)
+        self.assertEqual(r["draft"], keep)
+        self.assertEqual(r["mode"], "polish")
+        self.assertIn("原稿不被改动", r["declaration"])
+        self.assertFalse(r["initial"]["feasible"])     # 第三句含崔颢成句「乡关何处是」
+        self.assertTrue(r["best"]["feasible"])
+        changed = sum(1 for a, b in zip("".join(keep), "".join(r["best"]["lines"])) if a != b)
+        self.assertLessEqual(changed / 28, 0.2 + 1e-9)
+        self.assertTrue(r["diff"])
+
+    def test_polish_rejects_unsupported_forms(self):
+        e = self.h.optimize("七律", draft=["秋风萧瑟夜难眠", "独坐寒窗对月圆", "万里乡关何处是", "一灯孤影到天边"])
+        self.assertEqual(e["error"]["code"], "FORM_MISMATCH")
+        e = self.h.optimize(draft=["寻寻觅觅", "冷冷清清", "凄凄惨惨戚戚"])
+        self.assertEqual(e["error"]["code"], "NOT_JINTI")
+
+    def _llm_harness(self, client):
+        from hermes_poetry.nesy.harness import HarnessConfig, NeSyHarness
+        return NeSyHarness(self.h.engine, self.h.models, client=client, config=HarnessConfig())
+
+    def test_llm_reviser_in_the_loop(self):
+        fake = _FakeLLM()
+        r = self._llm_harness(fake).optimize("七绝", "送别友人", config=self._cfg(max_llm_calls=3, use_llm=None))
+        self.assertEqual(r["llm"]["name"], "llm:fake")
+        self.assertLessEqual(r["llm"]["calls"], 3)
+        self.assertIn("nesy_compose", fake.tasks)        # 初始种群的大模型初稿
+        self.assertIn("nesy_optimize", fake.tasks)       # OPRO 式修订
+        self.assertGreater(r["llm"]["proposed"], 0)
+        self.assertTrue(r["best"]["feasible"])          # 大模型候选同样须过验证器守门
+
+    def test_llm_trust_downgrade(self):
+        r = self._llm_harness(_FakeLLM(bad=True)).optimize(
+            "七绝", "送别友人", config=self._cfg(max_rounds=4, patience=10, max_llm_calls=6, use_llm=None))
+        self.assertEqual(r["llm"]["feasible_after_repair"], 0)
+        self.assertEqual(r["llm"]["calls"], 2)          # 初稿 1 次 + 第 1 轮 1 次后降级
+        self.assertIn("信任降级", r["llm_downgrade"])
+        self.assertTrue(r["best"]["feasible"])          # 降级后本地修订器照常工作
+
+    def test_on_stagnation_policy_only_escalates_when_stuck(self):
+        r = self._llm_harness(_FakeLLM()).optimize(
+            "五绝", "边塞征戍", config=self._cfg(max_rounds=6, patience=1, llm_policy="on_stagnation",
+                                             max_llm_calls=4, use_llm=None))
+        init_calls = r["trajectory"][0]["llm_calls"]
+        if not r["escalated"]:
+            self.assertTrue(all(row["llm_calls"] == init_calls for row in r["trajectory"]))
+        else:
+            self.assertTrue(any(row.get("event") for row in r["trajectory"]))
+
+
 class TestNeSyIntegrations(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -128,7 +253,8 @@ class TestNeSyIntegrations(unittest.TestCase):
 
     def test_tools_registered(self):
         names = self.reg.names()
-        for t in ("poetry_nesy_analyze", "poetry_nesy_compose", "poetry_nesy_critique", "poetry_nesy_char"):
+        for t in ("poetry_nesy_analyze", "poetry_nesy_compose", "poetry_nesy_critique", "poetry_nesy_char",
+                  "poetry_nesy_optimize"):
             self.assertIn(t, names)
 
     def test_tool_compact_payload(self):
@@ -143,6 +269,17 @@ class TestNeSyIntegrations(unittest.TestCase):
         self.assertIn("poetry_nesy_compose", [t["tool"] for t in res["tool_trace"]])
         self.assertIn("今人拟作", res["answer"])
 
+    def test_optimize_tool_and_agent_route(self):
+        r = self.reg.call("poetry_nesy_optimize", {"genre": "五绝", "theme": "江南雨景", "rounds": 2})
+        self.assertEqual(r.get("nesy"), "optimize")
+        self.assertTrue(r["feasible"])
+        self.assertIn("trace_digest", r["harness_trace"])
+        from hermes_poetry.agent.agent import PoetryAgent
+        res = PoetryAgent(registry=self.reg).ask(
+            "帮我润色这首：秋风萧瑟夜难眠，独坐寒窗对月圆。万里乡关何处是，一灯孤影到天边。")
+        self.assertIn("poetry_nesy_optimize", [t["tool"] for t in res["tool_trace"]])
+        self.assertIn("润色声明", res["answer"])
+
     def test_council_dispatches_nesy_specialist(self):
         from hermes_poetry.agent.council import Council
         res = Council(registry=self.reg).deliberate("《春望》@杜甫的音韵与诗性")
@@ -155,6 +292,10 @@ class TestNeSyIntegrations(unittest.TestCase):
         self.assertTrue(svc.nesy_analyze({"poem_ref": "《春望》@杜甫"})["verification"]["passed"])
         self.assertEqual(svc.nesy_critique({"lines": []})["error"]["code"], "EMPTY_DRAFT")
         self.assertIn("energy", svc.nesy_models())
+        r = svc.nesy_optimize({"lines": ["秋风萧瑟夜难眠", "独坐寒窗对月圆", "万里乡关何处是", "一灯孤影到天边"],
+                               "rounds": 1})
+        self.assertEqual(r["mode"], "polish")
+        self.assertEqual(r["config"]["max_rounds"], 1)
 
 
 if __name__ == "__main__":

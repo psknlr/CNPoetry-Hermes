@@ -186,6 +186,20 @@ class ServiceContext:
                               "recoverable": True}}
         return self.nesy.critique(lines, genre=str(body.get("genre", ""))[:4])
 
+    def nesy_optimize(self, body: Dict) -> Dict:
+        from ..nesy.optimizer import make_config
+        try:
+            rounds = int(body.get("rounds") or 6)
+        except (TypeError, ValueError):
+            rounds = 6
+        cfg = make_config(rounds=rounds, use_llm=False if body.get("use_llm") is False else None,
+                          guided=body.get("guided", True) is not False,
+                          adaptive=body.get("adaptive", True) is not False)
+        lines = self._str_list(body.get("lines"), 8)
+        return self.nesy.optimize(genre=str(body.get("genre", ""))[:4], theme=str(body.get("theme", ""))[:40],
+                                  keywords=self._str_list(body.get("keywords"), 6), draft=lines or None,
+                                  rhyme_char=str(body.get("rhyme_char", ""))[:1], config=cfg)
+
     def nesy_char(self, body: Dict) -> Dict:
         return self.nesy.char_profile(str(body.get("char", ""))[:1], k=12)
 

@@ -23,6 +23,7 @@ chinese-poetry 原始语料 → 作品级归一化（简繁双轨）→ 格律�
 →（意象档案｜词牌定格｜诗人档案｜韵伴聚类｜互文检测）
 → Hermes Skill 编译 → 检索/荐诗/对比/教学/研究/多智能体合议多端调用
 → 神经-符号耦合层（音韵×语义×语言×统计 四通道 · 能量/软逻辑双系统 · 约束生成 harness）
+→ 迭代优化回路（评审 → 文本梯度 → 本地算子/大模型提议 → 守门 → 约束支配选择）
 ```
 
 > **新增：神经-符号耦合诗学智能体（NeSy Harness）**——四通道感知（《广韵》音系、
@@ -30,6 +31,10 @@ chinese-poetry 原始语料 → 作品级归一化（简繁双轨）→ 格律�
 > Łukasiewicz 软逻辑，含统计诱导规则）× 约束生成（符号掩码解码 → 验证器 → 修复 →
 > 能量重排）。留出集消融：耦合 AUC 0.834（仅亚符号 0.641）；多通道情感融合 0.377
 > （单通道 ≤0.310）；约束生成硬约束通过率 100%，无约束统计解码 0%。
+> **迭代优化**：harness 第八阶段 `optimize`。符号-统计评审产出带坐标的「文本梯度」，
+> 本地算子（UCB 分配）或大模型（OPRO 式历史轨迹提示）据此提议，经验证器守门、按约束支配
+> 选择，逐轮推进。大模型有调用预算、信任降级和停滞升级。同评测预算下，评审分对多采样取优
+> 8/8 全胜，4-gram 袭用率减半。但 S1 诗性没有上升，这一点已如实写入文档。
 > 设计、全部实验与诚实边界见 **[docs/NESY.md](docs/NESY.md)**。
 
 ## 核心原则
@@ -199,7 +204,9 @@ python3 -m hermes_poetry nesy "《春望》@杜甫"              # 四通道全�
 python3 -m hermes_poetry nesy-compose --genre 七绝 --theme 秋夜思乡 --keywords 月,雁
 python3 -m hermes_poetry nesy-critique 春风吹绿江南岸 明月何时照我还 故人一别三千里 独上高楼望远山
 python3 -m hermes_poetry nesy-char 愁                     # 字的音韵/语义/词类/位置偏好档案
-python3 -m hermes_poetry nesy-eval                        # E1–E4 消融实验（约 100 秒）
+python3 -m hermes_poetry nesy-optimize --genre 七绝 --theme 送别友人             # 创作后多轮迭代优化
+python3 -m hermes_poetry nesy-optimize 秋风萧瑟夜难眠 独坐寒窗对月圆 万里乡关何处是 一灯孤影到天边  # 润色
+python3 -m hermes_poetry nesy-eval                        # E1–E5 消融实验（约 5 分钟；--n-opt 0 跳过 E5）
 ```
 
 | 层 | 符号侧 | 亚符号侧 | 耦合方式 |
@@ -307,6 +314,7 @@ python3 -m hermes_poetry llm-status
 | nesy E1 | 诗性能量判别：真诗 vs 5 类受控扰动（训练前预留切分） | 耦合 AUC 0.834；仅符号 0.813；仅亚符号 0.641 |
 | nesy E3 | 多通道情感融合（不含词表通道） | 0.377，多数类基线 0.308 |
 | nesy E4 | 约束生成硬约束通过率（平仄/押韵/原创） | 耦合 100%；无约束统计解码 0% |
+| nesy E5 | 迭代优化 vs 同评测预算多采样取优（中立评审 + 旁证裁判） | 评审分 0.828 vs 0.750（8/8）；4-gram 袭用率 0.19 vs 0.42；S1 诗性 0.808 vs 0.820（未提升） |
 
 > 口径声明：grounding 衡量**检索落地与引用编排正确性**——local 为确定性
 > 后端，其高分不代表语言模型的诗学理解能力；解释质量评测（人评/LLM 评）
@@ -315,8 +323,8 @@ python3 -m hermes_poetry llm-status
 ## 测试与对抗审核
 
 ```bash
-HERMES_TEST_FAST=1 python3 -m unittest discover -s tests   # 快速层：59 项 <1s（含 NeSy 单元层 25 项）
-python3 -m unittest discover -s tests                       # 全量：149 项（含语料级与 NeSy 集成层）
+HERMES_TEST_FAST=1 python3 -m unittest discover -s tests   # 快速层：66 项 <1s（含 NeSy 单元层 32 项）
+python3 -m unittest discover -s tests                       # 全量：164 项（含语料级与 NeSy 集成层）
 ```
 
 `tests/test_review.py` 是「无原文，不成论断」的可执行契约：伪造证据跨度、
@@ -345,9 +353,9 @@ hermes_poetry/
 ├── apps/         领域引擎：荐诗/对比/教学/全息/研究
 ├── eval/         检索/计量/引用落地三大评测
 ├── nesy/         神经-符号耦合：phonetic/distributional/linguistic/features/coupling/
-│                 verifiers/decoder/harness/eval（四通道 × 双系统 × 约束生成 harness）
+│                 verifiers/decoder/harness/optimizer/eval（四通道 × 双系统 × 约束生成 × 迭代优化）
 ├── server/       纯标准库 Web 控制台（21 视图中国风单页应用，宣纸/夜读双主题）
-└── cli.py        33 个子命令
+└── cli.py        34 个子命令
 ```
 
 ## 许可与研发机构

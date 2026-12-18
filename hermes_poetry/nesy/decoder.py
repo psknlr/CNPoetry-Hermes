@@ -94,8 +94,10 @@ class ConstrainedDecoder:
     def decode_line(self, spec: Dict, char_n: int, rhyme_set: Optional[List[str]],
                     theme: Dict[str, float], used: Set[str], used_feet: Set[str],
                     keywords: Set[str], kw_bigrams: Set[str], beam: int = 10,
-                    top: int = 3) -> List[Tuple[float, str]]:
+                    top: int = 3, banned: Optional[Set[str]] = None) -> List[Tuple[float, str]]:
+        """banned：禁用子串（迭代优化的「破套语」算子用；任一禁用串出现即剪枝）。"""
         lm, pos = self.m.lm, self.m.pos
+        banned = {b for b in (banned or ()) if b}
         tmpl, strict = spec["template"], set(spec["strict"])
         orig = self._orig
         theme_top = [c for c, _ in sorted(theme.items(), key=lambda kv: -kv[1])[:80]]
@@ -120,6 +122,8 @@ class ConstrainedDecoder:
                             continue
                     line = pre + c
                     if orig is not None and len(line) >= 5 and line[-5:] in orig:
+                        continue
+                    if banned and any(line.endswith(b) for b in banned):
                         continue
                     s = sc + math.log(lm.prob(c, u, v))
                     s += self.alpha * theme.get(c, 0.0)

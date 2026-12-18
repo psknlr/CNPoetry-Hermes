@@ -59,6 +59,7 @@ route("POST", "/api/tool", "tool")
 route("POST", "/api/nesy/analyze", "nesy_analyze")
 route("POST", "/api/nesy/compose", "nesy_compose")
 route("POST", "/api/nesy/critique", "nesy_critique")
+route("POST", "/api/nesy/optimize", "nesy_optimize")
 route("POST", "/api/nesy/char", "nesy_char")
 route("GET", "/api/nesy/models", "nesy_models")
 
